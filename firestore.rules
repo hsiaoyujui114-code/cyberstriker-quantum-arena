@@ -1,0 +1,16 @@
+rules_version = '2';
+
+// CyberStriker 雲端存檔規則（Firebase Firestore）
+// 部署方法：Firebase Console → Firestore Database →「規則」頁面，
+// 把這個檔案的內容整份貼上去取代原本的規則，按「發布」。
+//
+// 意思：saves/{userId} 這個文件，只有登入的本人（request.auth.uid == userId）
+// 能讀寫。沒有登入的人什麼都看不到，別人也看不到你的存檔。
+// 排行榜以後如果要做全服榜，要另外開一個公開可讀的集合，現在先不要。
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /saves/{userId} {
+      allow read, write: if request.auth != null && request.auth.uid == userId;
+    }
+  }
+}

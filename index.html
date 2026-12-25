@@ -286,7 +286,7 @@
     <section id="view_rank" class="tab-view">
       <div style="max-width: 720px; margin: 0 auto;">
         <h2 style="font-size: 20px; color: var(--primary-cyan); margin-bottom: 4px;"><i class="fa-solid fa-ranking-star"></i> 排行榜</h2>
-        <p style="font-size: 13px; color: #94a3b8; margin-bottom: 16px;">本機排行榜：只統計這台瀏覽器上登入過的帳號。雲端同步已停用，所以沒有全服排行。</p>
+        <p style="font-size: 13px; color: #94a3b8; margin-bottom: 16px;">全球排行榜：所有玩家共用同一個榜，打完一場自動上榜（訪客模式不上榜）。本機排行榜只統計這台瀏覽器上登入過的帳號。</p>
 
         <!-- 我的戰績 -->
         <div style="background: rgba(0,243,255,0.06); border: 1px solid rgba(0,243,255,0.35); border-radius: 10px; padding: 16px; margin-bottom: 16px;">
@@ -300,6 +300,12 @@
             <div><div style="font-size: 22px; font-weight: 900; color: #f59e0b;" id="rankMyStreak">—</div><div style="font-size: 12px; color: #94a3b8;">目前連勝</div></div>
             <div><div style="font-size: 22px; font-weight: 900; color: #f59e0b;" id="rankMyBestStreak">—</div><div style="font-size: 12px; color: #94a3b8;">最高連勝</div></div>
           </div>
+        </div>
+
+        <!-- 全球排行榜 -->
+        <div style="background: rgba(255,215,0,0.05); border: 1px solid rgba(255,215,0,0.35); border-radius: 10px; padding: 16px; margin-bottom: 16px;">
+          <div style="font-weight: 800; font-size: 15px; color: #ffd700; margin-bottom: 8px;"><i class="fa-solid fa-earth-asia"></i> 全球排行榜（依勝場排）</div>
+          <div id="cloudLeaderboardList"></div>
         </div>
 
         <!-- 本機排行榜 -->
@@ -976,7 +982,7 @@
           <span id="cloudSyncModalIcon" style="font-size: 18px; color: #00f3ff;"><i class="fa-solid fa-cloud-arrow-up"></i></span>
           <div>
             <div id="cloudSyncModalTitle" style="font-size: 13px; font-weight: 800; color: #00f3ff;">本機存檔服務：已就緒</div>
-            <div id="cloudSyncModalDesc" style="font-size: 11px; color: #94a3b8;">登入同一個 Email 即可在任何電腦自動同步金幣、造型與戰績</div>
+            <div id="cloudSyncModalDesc" style="font-size: 11px; color: #94a3b8;">用 Google 登入可跨電腦同步雲端；只填信箱登入，進度只存在這台電腦</div>
           </div>
         </div>
         <button type="button" class="nav-tab-btn" id="forceCloudSyncBtn" style="font-size: 11px; padding: 5px 10px; border-color: #00f3ff; color: #00f3ff; white-space: nowrap;">
@@ -994,6 +1000,12 @@
 
       <!-- Google Identity Services 官方登入按鈕 (設定 GOOGLE_CLIENT_ID 後顯示) -->
       <div id="googleSignInBtn" style="display: none; justify-content: center;"></div>
+
+      <!-- 用 Google 登入並同步雲端（Firebase Auth；沒設定會先提醒） -->
+      <button type="button" class="nav-tab-btn" id="firebaseGoogleBtn" style="background: #fff; color: #000; justify-content: center; padding: 10px; font-weight: 800; border: none;">
+        <i class="fa-brands fa-google" style="color: #4285F4;"></i> 用 Google 登入並同步雲端
+      </button>
+      <div style="font-size: 11px; color: #94a3b8; margin-top: -4px;">用 Google 登入後，進度會同步到雲端（只有你登入才看得到）；只填信箱登入的話，進度只存在這台電腦。</div>
 
       <!-- 途徑一：手動輸入 Gmail 信箱 -->
       <form id="manualEmailForm" style="display: flex; flex-direction: column; gap: 10px;">

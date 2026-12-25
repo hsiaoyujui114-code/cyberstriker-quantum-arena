@@ -8,6 +8,7 @@ import { SKILLS, ARCHETYPES, WEAPON_TIERS, TIER_CONFIG, getRandomAiWeapons } fro
 import { SKINS } from './data/skins.js';
 import { STAGES, getStageById, getRandomStage } from './data/stages.js';
 import { saveSystem } from './save_system.js';
+import { submitCloudScore, fetchCloudLeaderboard } from './cloud_leaderboard.js';
 import { soundEngine } from './engine/audio.js';
 import { characterRenderer } from './engine/character_renderer.js';
 import { combatEngine } from './engine/combat.js';
@@ -396,6 +397,9 @@ class CyberStrikerApp {
     setText('rankMyStreak', stats.currentStreak > 0 ? `${stats.currentStreak} 連勝` : '—');
     setText('rankMyBestStreak', stats.bestStreak > 0 ? `${stats.bestStreak} 連勝` : '—');
 
+    // 全球排行榜（Cloudflare）：先送自己的戰績，再抓榜單顯示
+    this._renderCloudLeaderboard();
+
     const list = document.getElementById('leaderboardList');
     if (!list) return;
     const rows = saveSystem.getLocalLeaderboard(10);
@@ -415,6 +419,50 @@ class CyberStrikerApp {
         <span style="font-size: 12px; color: #94a3b8; white-space: nowrap;">最高 ${r.bestStreak} 連勝</span>
       </div>`;
     }).join('');
+  }
+
+  // 把自己的戰績送上全球榜（訪客不上榜；還沒打過也不送）
+  async _submitMyCloudScore() {
+    const u = saveSystem.currentUser;
+    if (saveSystem.isGuest || !u || !u.uid || !u.nickname) return { ok: false };
+    const s = saveSystem.getMyStats();
+    if (s.total <= 0) return { ok: false };
+    return submitCloudScore({ uid: u.uid, name: u.nickname, wins: s.wins, losses: s.losses, draws: s.draws });
+  }
+
+  // 全球排行榜：所有玩家共用同一個榜，資料在 Cloudflare
+  async _renderCloudLeaderboard() {
+    const list = document.getElementById('cloudLeaderboardList');
+    if (!list) return;
+    const noteStyle = 'text-align: center; color: #94a3b8; padding: 24px; font-size: 14px;';
+    list.innerHTML = `<div style="${noteStyle}">載入全球排行榜中…</div>`;
+    await this._submitMyCloudScore();
+    const players = await fetchCloudLeaderboard(50);
+    if (players === null) {
+      list.innerHTML = `<div style="${noteStyle}">連不上全球排行榜，檢查網路後再打開一次。</div>`;
+      return;
+    }
+    const guestNote = saveSystem.isGuest
+      ? '<div style="text-align: center; color: #94a3b8; padding: 12px; font-size: 13px;">訪客模式不會上全球榜，登入帳號打完一場就會上榜。</div>'
+      : '';
+    if (players.length === 0) {
+      list.innerHTML = `<div style="${noteStyle}">全球排行榜還沒有人，打一場就會上榜！</div>${guestNote}`;
+      return;
+    }
+    const myUid = !saveSystem.isGuest && saveSystem.currentUser ? saveSystem.currentUser.uid : null;
+    const medal = ['🥇', '🥈', '🥉'];
+    list.innerHTML = players.map((p, i) => {
+      const isMe = myUid && p.uid === myUid;
+      const mark = isMe ? '<span style="font-size: 11px; color: #00f3ff; border: 1px solid #00f3ff; border-radius: 4px; padding: 1px 6px; margin-left: 6px;">你</span>' : '';
+      const total = p.total ?? (p.wins + p.losses + p.draws);
+      const winRate = total > 0 ? (p.wins / total) * 100 : 0;
+      return `<div style="display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-bottom: 1px solid rgba(255,255,255,0.08); ${isMe ? 'background: rgba(0,243,255,0.07);' : ''}">
+        <span style="width: 32px; text-align: center; font-size: 16px; font-weight: 900;">${medal[i] || i + 1}</span>
+        <span style="flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 800;">${escapeHtml(p.name)}${mark}</span>
+        <span style="font-size: 13px; color: #cbd5e1; white-space: nowrap;">${p.wins} 勝 ${p.losses} 敗 ${p.draws} 平</span>
+        <span style="font-size: 13px; color: #ffd700; font-weight: 900; white-space: nowrap;">勝率 ${winRate.toFixed(1)}%</span>
+      </div>`;
+    }).join('') + guestNote;
   }
 
   // 結算畫面底下顯示目前戰績（打完馬上看得到勝率和連勝變了）
@@ -810,6 +858,8 @@ class CyberStrikerApp {
     modal.classList.add('active');
 
     this.initGoogleSignIn();
+    // Firebase 還記得登入的話，把雲端連線接回來（不跳提示）
+    saveSystem.restoreFirebaseSession().catch(() => {});
     this.renderRegisteredAccounts();
     this.updateCloudSyncUI(saveSystem.syncState, saveSystem.lastSyncMessage);
   }
@@ -897,6 +947,53 @@ class CyberStrikerApp {
       return;
     }
     await this._completeEmailLogin(payload.email, '');
+  }
+
+  // ─── 用 Google 登入並同步雲端（Firebase Auth）───
+  async signInWithFirebaseGoogle() {
+    let res;
+    try {
+      res = await saveSystem.signInWithGoogle();
+    } catch (err) {
+      console.error('Firebase Google login error:', err);
+      const msg = String(err?.code || err?.message || '');
+      if (msg.includes('popup-blocked')) {
+        alert('瀏覽器擋住了 Google 登入彈窗，請允許彈出視窗再試一次。');
+      } else if (msg.includes('popup-closed-by-user') || msg.includes('cancelled-popup-request')) {
+        alert('登入視窗被關掉了，請再試一次。');
+      } else {
+        alert('Google 登入發生問題，請再試一次。');
+      }
+      return;
+    }
+    if (!res || !res.ok) {
+      if (res?.reason === 'not-configured') {
+        alert('雲端還沒設定：請先到 Firebase 開專案，把設定貼到 js/firebase-config.js（看 FIREBASE_SETUP.md）。設定好之前，進度只存在這台瀏覽器。');
+      } else if (res?.reason === 'no-email') {
+        alert('這個 Google 帳號沒有 Email，無法登入。');
+      } else {
+        alert('Google 登入沒有完成，請再試一次。');
+      }
+      return;
+    }
+
+    const u = res.user;
+    const skinNames = (u.skins || []).map(sid => {
+      const sk = SKINS.find(s => s.id === sid);
+      return sk ? sk.name : sid;
+    }).join('、');
+    soundEngine.playUI('equip');
+    if (res.isNewUser) {
+      alert(`🎉 歡迎新戰士！已發放 50,000 能量幣與初始造型，進度會同步到雲端。\n🥋 當前外觀：\n${skinNames}`);
+    } else {
+      alert(`✅ 歡迎回來，${u.nickname}！\n已和雲端同步進度：\n💰 能量幣：${u.credits.toLocaleString()}\n🥋 外觀 (${u.skins?.length || 0} 套)：\n${skinNames}`);
+    }
+    this.updateUserHUD();
+    this.renderSkinsInventory();
+    this.renderShopCatalog();
+    this.renderRegisteredAccounts();
+    this.pedestalSkin = this.getEquippedSkin();
+    this.closeAuthModal();
   }
 
   // Email 登入共用流程：讀取本機進度、提示結果並刷新大廳
@@ -4051,6 +4148,18 @@ class CyberStrikerApp {
       : saveSystem.recordBattleResult(won, this.aiDifficulty, isAi);
     // 平手 +50 幣已經在 recordBattleResult 裡發了，這裡不再另外加（以前是分開加，改完要小心不要發兩次）
 
+    // 打完把戰績送上全球排行榜（重播不送；訪客不上榜，_submitMyCloudScore 裡有擋）
+    if (!this._isReplayPlayback) {
+      this._submitMyCloudScore().then(r => {
+        if (r && r.ok && r.rank) {
+          const el = document.getElementById('matchStatsLine');
+          if (el && el.textContent && !el.textContent.includes('全球排名')) {
+            el.textContent += `・全球排名第 ${r.rank} 名`;
+          }
+        }
+      }).catch(() => {});
+    }
+
     const endModal = document.getElementById('matchEndModal');
     const resultTitle = document.getElementById('matchResultTitle');
     const creditsReward = document.getElementById('matchRewardAmount');
@@ -4829,12 +4938,28 @@ class CyberStrikerApp {
       };
     }
 
+    // 用 Google 登入並同步雲端（Firebase Auth 彈窗；沒設定會先提醒）
+    const firebaseGoogleBtn = document.getElementById('firebaseGoogleBtn');
+    if (firebaseGoogleBtn) {
+      firebaseGoogleBtn.onclick = async () => {
+        firebaseGoogleBtn.disabled = true;
+        const oldHtml = firebaseGoogleBtn.innerHTML;
+        firebaseGoogleBtn.innerHTML = '<i class="fa-solid fa-rotate fa-spin"></i> 登入中...';
+        try {
+          await this.signInWithFirebaseGoogle();
+        } finally {
+          firebaseGoogleBtn.disabled = false;
+          firebaseGoogleBtn.innerHTML = oldHtml;
+        }
+      };
+    }
+
     // 立即強制雲端雙向同步按鈕
     const forceCloudSyncBtn = document.getElementById('forceCloudSyncBtn');
     if (forceCloudSyncBtn) {
       forceCloudSyncBtn.onclick = async () => {
         if (saveSystem.isGuest) {
-          alert('訪客身分無法同步雲端，請先在下方輸入 Gmail 登入！');
+          alert('訪客身分無法同步雲端，請先用 Google 登入！');
           return;
         }
         forceCloudSyncBtn.disabled = true;

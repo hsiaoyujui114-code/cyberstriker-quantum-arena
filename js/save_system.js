@@ -8,6 +8,14 @@
  */
 
 import { antiCheat } from './engine/anti_cheat.js';
+import {
+  isFirebaseConfigured,
+  firebaseSignInWithGoogle,
+  firebaseRestoreSession,
+  firebaseCurrentUid,
+  firebaseFetchSave,
+  firebaseUploadSave
+} from './firebase_cloud.js';
 
 const STORAGE_KEY_CURRENT = "cyberstriker_current_session";
 const STORAGE_KEY_ACCOUNTS = "cyberstriker_cloud_accounts";
@@ -69,6 +77,8 @@ export class SaveSystem {
   constructor() {
     this.currentUser = null;
     this.isGuest = false;
+    this._firebaseUid = null; // 只有用 Google 登入才有；只填信箱登入沒有 uid，雲端不連線
+    this._cloudUploadTimer = null;
     this.accounts = this._loadAccountsFromStorage();
     this.syncListeners = [];
     this.syncState = "idle"; // "idle" | "syncing" | "synced" | "error"
@@ -209,21 +219,50 @@ export class SaveSystem {
   }
 
   /**
-   * 雲端存檔讀取：已停用（2026-11-22）。
-   * 舊的 kvdb.io bucket 沒有密碼、任何人都能讀寫，改回只讀本機。
-   * 保留這個函式是為了不改壞呼叫它的地方，一律回傳 null（= 本機沒有雲端紀錄）。
+   * 雲端存檔讀取（2026-11-22 改接 Firebase Firestore）。
+   * 只有用 Google 登入（有 uid）才讀得到自己的 saves/{uid}；
+   * 沒設定、沒登入、或雲端沒有存檔，都回傳 null（= 用本機進度）。
    */
   async fetchFromCloud(email) {
-    return null;
+    try {
+      const uid = this._firebaseUid || firebaseCurrentUid();
+      if (!uid) return null;
+      return await firebaseFetchSave(uid);
+    } catch (e) {
+      console.warn("Cloud fetch failed:", e);
+      return null;
+    }
   }
 
   /**
-   * 雲端存檔寫入：已停用（2026-11-22），見 fetchFromCloud 的說明。
-   * 存檔已經在 _saveCurrent() 寫進本機 localStorage，這裡只回報「已存本機」。
+   * 雲端存檔寫入（Firebase Firestore saves/{uid}）。
+   * 沒設定或沒用 Google 登入就回傳 false，進度照樣存在本機，不報錯。
    */
   async saveToCloud(userData) {
-    this._setSyncState("idle", "已儲存於本機");
-    return false;
+    try {
+      if (!isFirebaseConfigured()) {
+        this._setSyncState("idle", "雲端未設定（本機存檔）");
+        return false;
+      }
+      const uid = this._firebaseUid || firebaseCurrentUid();
+      if (!uid) return false;
+      const ok = await firebaseUploadSave(uid, userData || this.currentUser);
+      if (ok) this._setSyncState("synced", "已同步至雲端");
+      return ok;
+    } catch (e) {
+      console.warn("Cloud save failed:", e);
+      return false;
+    }
+  }
+
+  /** 本機存檔後，排程把最新進度推上雲端（10 秒內多次存檔只推一次） */
+  _scheduleCloudUpload() {
+    if (!isFirebaseConfigured() || !(this._firebaseUid || firebaseCurrentUid())) return;
+    if (this._cloudUploadTimer) clearTimeout(this._cloudUploadTimer);
+    this._cloudUploadTimer = setTimeout(() => {
+      this._cloudUploadTimer = null;
+      this.saveToCloud(this.currentUser).catch(() => {});
+    }, 10000);
   }
 
   /**
@@ -303,20 +342,94 @@ export class SaveSystem {
   }
 
   /**
-   * 手動同步：已停用（2026-11-22），舊的公開雲端不安全，見 fetchFromCloud。
-   * 永遠回傳失敗 + 原因，讓按「立即同步」的人知道改用存檔代碼搬移。
+   * 手動同步（Firebase 雙向同步）：抓雲端存檔，跟本機合併（取最大值、不遺失），再推回去。
+   * 沒設定、沒用 Google 登入、或訪客帳號，都回傳失敗 + 原因。
    */
   async syncWithCloud(targetEmail = null) {
-    const email = targetEmail || (this.currentUser ? this.currentUser.email : null);
-    if (!email || email.includes("offline.local")) {
-      return { success: false, reason: "訪客帳號無法進行雲端同步" };
+    if (!isFirebaseConfigured()) {
+      return { success: false, reason: "雲端還沒設定：請先到 Firebase 開專案，把設定貼到 js/firebase-config.js（看 FIREBASE_SETUP.md）" };
+    }
+    if (this.isGuest || !this.currentUser || !this.currentUser.email || this.currentUser.email.includes("offline.local")) {
+      return { success: false, reason: "訪客帳號無法同步雲端，請先用 Google 登入" };
+    }
+    const uid = this._firebaseUid || firebaseCurrentUid();
+    if (!uid) {
+      return { success: false, reason: "請先用 Google 登入（雲端存檔要登入才看得到，只填信箱登入不會同步）" };
     }
 
-    this._setSyncState("idle", "本機存檔（雲端同步已停用）");
-    return {
-      success: false,
-      reason: "雲端同步已停用：舊的雲端空間沒有密碼，任何人都讀得到存檔。進度只存在這台電腦，換電腦請用「複製備用量子存檔代碼」搬過去。"
-    };
+    this._setSyncState("syncing", "正在與雲端同步存檔");
+    try {
+      const remote = await this.fetchFromCloud();
+      if (remote) {
+        const merged = this._mergeAccounts(remote, this.currentUser);
+        this.currentUser = merged;
+        this.accounts[this.currentUser.email] = merged;
+      }
+      await this.saveToCloud(this.currentUser);
+      this._saveAccountsToStorage();
+      this._persistSession();
+      this._setSyncState("synced", "已同步至雲端");
+      return { success: true, user: this.currentUser, restoreSource: remote ? "cloud" : "local" };
+    } catch (e) {
+      console.warn("Cloud sync failed:", e);
+      this._setSyncState("error", "雲端同步失敗，已保留本機進度");
+      return { success: false, reason: "雲端同步失敗（網路或設定問題），進度還在本機： " + (e.message || e) };
+    }
+  }
+
+  /**
+   * 用 Google 登入（Firebase Auth 彈窗）：登入成功才有 uid，才能用雲端。
+   * 登入後先抓雲端存檔跟本機合併，兩邊都不會丟。
+   */
+  async signInWithGoogle() {
+    if (!isFirebaseConfigured()) {
+      return { ok: false, reason: "not-configured" };
+    }
+    const res = await firebaseSignInWithGoogle();
+    if (!res.ok) return res;
+    this._firebaseUid = res.uid;
+    const email = (res.email || "").trim().toLowerCase();
+    if (!email) return { ok: false, reason: "no-email" };
+
+    const login = await this.loginWithEmail(email, res.displayName || "");
+    if (res.photoURL) {
+      this.currentUser.avatar = res.photoURL;
+      this._saveCurrent();
+    }
+    // 抓雲端合併（本機新帳號就直接推上去）
+    try {
+      const remote = await this.fetchFromCloud();
+      if (remote) {
+        const merged = this._mergeAccounts(remote, this.currentUser);
+        this.currentUser = merged;
+        this.accounts[email] = merged;
+        this._saveAccountsToStorage();
+        this._persistSession();
+      }
+      await this.saveToCloud(this.currentUser);
+    } catch (e) {
+      console.warn("Google login cloud merge failed (local progress kept):", e);
+    }
+    return { ok: true, user: this.currentUser, isNewUser: login.isNewUser, restoreSource: "cloud" };
+  }
+
+  /**
+   * 頁面重整後：如果 Firebase 還記得登入，而且跟本機帳號是同一個信箱，
+   * 就把 uid 接回來，背景默默同步一次（不跳提示）。
+   */
+  async restoreFirebaseSession() {
+    try {
+      if (!isFirebaseConfigured()) return false;
+      const sess = await firebaseRestoreSession();
+      if (!sess || !sess.uid || !sess.email) return false;
+      if (!this.currentUser || !this.currentUser.email) return false;
+      if (this.currentUser.email.toLowerCase() !== sess.email.toLowerCase()) return false;
+      this._firebaseUid = sess.uid;
+      this.syncWithCloud().catch(() => {});
+      return true;
+    } catch (e) {
+      return false;
+    }
   }
 
   /**
@@ -366,6 +479,7 @@ export class SaveSystem {
     }
 
     this.isGuest = false;
+    this._firebaseUid = null; // 只填信箱登入沒有 uid，雲端不連線
     this._persistSession();
     this._saveAccountsToStorage();
     this._setSyncState("idle", "已儲存於本機");
@@ -381,6 +495,7 @@ export class SaveSystem {
       this.currentUser = this.accounts[email];
       this.currentUser.lastLogin = new Date().toISOString();
       this.isGuest = false;
+      this._firebaseUid = null; // 切換帳號後要重新用 Google 登入才連雲端
       this._persistSession();
       this._saveAccountsToStorage();
 
@@ -395,6 +510,7 @@ export class SaveSystem {
    */
   loginAsGuest(existingGuestData = null) {
     this.isGuest = true;
+    this._firebaseUid = null;
     this.currentUser = existingGuestData || {
       uid: "CY-GUEST-" + Math.floor(1000 + Math.random() * 9000),
       email: "guest@offline.local",
@@ -662,10 +778,10 @@ export class SaveSystem {
     if (!this.isGuest && this.currentUser && this.currentUser.email) {
       this.accounts[this.currentUser.email] = { ...this.currentUser };
       this._saveAccountsToStorage();
-
-      // 只存本機，不再上傳雲端
     }
     this._persistSession();
+    // 有 Google 登入才排程上傳雲端；沒登入就只存本機
+    this._scheduleCloudUpload();
   }
 
   _persistSession() {
